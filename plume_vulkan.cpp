@@ -16,10 +16,6 @@
 #include <climits>
 #include <unordered_map>
 
-#if defined(__ANDROID__)
-#include <jni.h>
-#endif
-
 #if DLSS_ENABLED
 #   include "render/plume_dlss.h"
 #endif
@@ -4721,8 +4717,7 @@ namespace plume {
 };
 
 #if defined(__ANDROID__)
-extern "C" JNIEXPORT void JNICALL
-Java_io_github_banjorecomp_BanjoSDLActivity_nativeSetAndroidSurfaceReady(JNIEnv*, jclass, jboolean ready) {
-    plume::g_androidSurfaceReady.store(ready == JNI_TRUE, std::memory_order_release);
+extern "C" void plume_set_android_surface_ready(int ready) {
+    plume::g_androidSurfaceReady.store(ready != 0, std::memory_order_release);
 }
 #endif
