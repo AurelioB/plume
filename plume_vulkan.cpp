@@ -29,6 +29,17 @@
 // - Fix resource pools.
 
 namespace plume {
+    static std::atomic<VulkanLoaderInitializeCallback> g_vulkanLoaderInitializeCallback{nullptr};
+    static std::atomic<VulkanPhysicalDeviceObserver> g_vulkanPhysicalDeviceObserver{nullptr};
+
+    void SetVulkanLoaderInitializeCallback(VulkanLoaderInitializeCallback callback) {
+        g_vulkanLoaderInitializeCallback.store(callback, std::memory_order_release);
+    }
+
+    void SetVulkanPhysicalDeviceObserver(VulkanPhysicalDeviceObserver observer) {
+        g_vulkanPhysicalDeviceObserver.store(observer, std::memory_order_release);
+    }
+
 #if defined(__ANDROID__)
     static std::atomic<bool> g_androidSurfaceReady{true};
 #endif
@@ -3904,6 +3915,9 @@ namespace plume {
 
         // Store properties.
         vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+        if (const auto observer = g_vulkanPhysicalDeviceObserver.load(std::memory_order_acquire)) {
+            observer(physicalDeviceProperties);
+        }
 
         // Check for supported features.
         void *featuresChain = nullptr;
@@ -4540,7 +4554,8 @@ namespace plume {
 #else
     VulkanInterface::VulkanInterface() {
 #endif
-        VkResult res = volkInitialize();
+        const auto loaderInitialize = g_vulkanLoaderInitializeCallback.load(std::memory_order_acquire);
+        VkResult res = loaderInitialize ? loaderInitialize() : volkInitialize();
         if (res != VK_SUCCESS) {
             fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
             return;

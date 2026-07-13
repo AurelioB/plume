@@ -44,6 +44,15 @@
 #endif
 
 namespace plume {
+    // Optional host hooks for applications that provide their own Vulkan loader.
+    // Register these before creating a VulkanInterface. Passing nullptr restores
+    // Plume's default behavior.
+    using VulkanLoaderInitializeCallback = VkResult (*)();
+    using VulkanPhysicalDeviceObserver = void (*)(const VkPhysicalDeviceProperties &properties);
+
+    void SetVulkanLoaderInitializeCallback(VulkanLoaderInitializeCallback callback);
+    void SetVulkanPhysicalDeviceObserver(VulkanPhysicalDeviceObserver observer);
+
     struct VulkanCommandQueue;
     struct VulkanDevice;
     struct VulkanInterface;
