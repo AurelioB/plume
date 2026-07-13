@@ -89,7 +89,7 @@ if(WIN32)
     )
 endif()
 
-if(PLUME_SDL_VULKAN_ENABLED)
+if(PLUME_SDL_VULKAN_ENABLED OR CMAKE_SYSTEM_NAME MATCHES "Android")
     target_compile_definitions(plume PUBLIC PLUME_SDL_VULKAN_ENABLED)
     target_include_directories(plume PUBLIC ${SDL2_INCLUDE_DIRS})
 endif()

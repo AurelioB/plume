@@ -16,9 +16,11 @@
 
 #if defined(_WIN64)
 #define VK_USE_PLATFORM_WIN32_KHR
+#elif defined(PLUME_SDL_VULKAN_ENABLED)
+// SDL creates the platform surface for Vulkan; do not force the Android surface path while using SDL.
 #elif defined(__ANDROID__)
 #define VK_USE_PLATFORM_ANDROID_KHR
-#elif defined(__linux__) && !defined(PLUME_SDL_VULKAN_ENABLED)
+#elif defined(__linux__)
 #define VK_USE_PLATFORM_XLIB_KHR
 #elif defined(__APPLE__)
 #define VK_USE_PLATFORM_METAL_EXT
@@ -42,6 +44,15 @@
 #endif
 
 namespace plume {
+    // Optional host hooks for applications that provide their own Vulkan loader.
+    // Register these before creating a VulkanInterface. Passing nullptr restores
+    // Plume's default behavior.
+    using VulkanLoaderInitializeCallback = VkResult (*)();
+    using VulkanPhysicalDeviceObserver = void (*)(const VkPhysicalDeviceProperties &properties);
+
+    void SetVulkanLoaderInitializeCallback(VulkanLoaderInitializeCallback callback);
+    void SetVulkanPhysicalDeviceObserver(VulkanPhysicalDeviceObserver observer);
+
     struct VulkanCommandQueue;
     struct VulkanDevice;
     struct VulkanInterface;

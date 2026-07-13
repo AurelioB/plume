@@ -11,6 +11,7 @@
 #include "plume_vulkan.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <climits>
 #include <unordered_map>
@@ -28,6 +29,21 @@
 // - Fix resource pools.
 
 namespace plume {
+    static std::atomic<VulkanLoaderInitializeCallback> g_vulkanLoaderInitializeCallback{nullptr};
+    static std::atomic<VulkanPhysicalDeviceObserver> g_vulkanPhysicalDeviceObserver{nullptr};
+
+    void SetVulkanLoaderInitializeCallback(VulkanLoaderInitializeCallback callback) {
+        g_vulkanLoaderInitializeCallback.store(callback, std::memory_order_release);
+    }
+
+    void SetVulkanPhysicalDeviceObserver(VulkanPhysicalDeviceObserver observer) {
+        g_vulkanPhysicalDeviceObserver.store(observer, std::memory_order_release);
+    }
+
+#if defined(__ANDROID__)
+    static std::atomic<bool> g_androidSurfaceReady{true};
+#endif
+
     // Backend constants.
 
     // Required buffer alignment for acceleration structures.
@@ -51,7 +67,9 @@ namespace plume {
 #   if defined(_WIN64)
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
 #   elif defined(__ANDROID__)
+#   if !defined(PLUME_SDL_VULKAN_ENABLED)
         VK_KHR_ANDROID_SURFACE_EXTENSION_NAME,
+#   endif
 #   elif defined(__linux__)
 #   if !defined(PLUME_SDL_VULKAN_ENABLED)
         VK_KHR_XLIB_SURFACE_EXTENSION_NAME,
@@ -1171,6 +1189,9 @@ namespace plume {
             VkDescriptorSetLayoutBinding dstBinding = {};
             dstBinding.binding = srcRange.binding;
             dstBinding.descriptorCount = srcRange.count;
+            if (descriptorSetDesc.lastRangeIsBoundless && (i == descriptorSetDesc.descriptorRangesCount - 1)) {
+                dstBinding.descriptorCount = std::max(descriptorSetDesc.boundlessRangeSize, 1U);
+            }
             dstBinding.stageFlags = VK_SHADER_STAGE_ALL;
             dstBinding.descriptorType = toVk(srcRange.type);
             if (srcRange.immutableSampler != nullptr) {
@@ -2197,6 +2218,16 @@ namespace plume {
         // Check if the format we requested is part of the supported surface formats.
         std::vector<VkSurfaceFormatKHR> compatibleSurfaceFormats;
         VkFormat requestedFormat = toVk(desc.format);
+#if defined(__ANDROID__)
+        // Android drivers may not expose the desktop-preferred RT64 swapchain
+        // format. Use the native surface format rather than leaving the swapchain
+        // format undefined or failing construction before resize().
+        if (surfaceFormatCount == 0) {
+            fprintf(stderr, "No surface formats were found.\n");
+            return;
+        }
+        pickedSurfaceFormat = surfaceFormats[0];
+#else
         for (uint32_t i = 0; i < surfaceFormatCount; i++) {
             if (surfaceFormats[i].format == requestedFormat) {
                 compatibleSurfaceFormats.emplace_back(surfaceFormats[i]);
@@ -2220,6 +2251,7 @@ namespace plume {
         if (pickedSurfaceFormat.format == VK_FORMAT_UNDEFINED) {
             pickedSurfaceFormat = compatibleSurfaceFormats[0];
         }
+#endif
 
         // Sets the required presentation mode.
         setVsyncEnabled(true);
@@ -2310,6 +2342,11 @@ namespace plume {
     }
 
     bool VulkanSwapChain::resize() {
+#if defined(__ANDROID__)
+        if (!g_androidSurfaceReady.load(std::memory_order_acquire)) {
+            return false;
+        }
+#endif
         getWindowSize(width, height);
 
         // Don't recreate the swap chain at all if the window doesn't have a valid size.
@@ -2320,9 +2357,43 @@ namespace plume {
         // Destroy any image view references to the current swap chain.
         releaseImageViews();
 
+#if defined(__ANDROID__) && defined(PLUME_SDL_VULKAN_ENABLED)
+        // Android can destroy and recreate the underlying native window while
+        // keeping the same SDL_Window alive (for example when DocumentsUI is
+        // opened for mod installation). A VkSurfaceKHR is tied to the old
+        // native window, so rebuilding only the swapchain can leave rendering
+        // stuck on an abandoned BufferQueue. SDL/Android allows only one active
+        // Vulkan surface connection to the SurfaceView, so destroy the old
+        // surface before asking SDL for a replacement. If creation fails, leave
+        // surface == VK_NULL_HANDLE and vk == VK_NULL_HANDLE so the next resize
+        // attempt can retry instead of becoming permanently unrecoverable.
+        releaseSwapChain();
+        VulkanInterface *renderInterface = commandQueue->device->renderInterface;
+        if (surface != VK_NULL_HANDLE) {
+            vkDestroySurfaceKHR(renderInterface->instance, surface, nullptr);
+            surface = VK_NULL_HANDLE;
+        }
+
+        SDL_bool sdlRes = SDL_Vulkan_CreateSurface(desc.renderWindow, renderInterface->instance, &surface);
+        if (sdlRes == SDL_FALSE) {
+            fprintf(stderr, "SDL_Vulkan_CreateSurface failed during Android resize with error %s.\n", SDL_GetError());
+            surface = VK_NULL_HANDLE;
+            return false;
+        }
+#endif
+
         // Query surface capabilities to get the valid extent bounds.
         VkSurfaceCapabilitiesKHR surfaceCapabilities = {};
         vkGetPhysicalDeviceSurfaceCapabilitiesKHR(commandQueue->device->physicalDevice, surface, &surfaceCapabilities);
+#if defined(__ANDROID__)
+        // Android's currentExtent is authoritative for the native surface. SDL's
+        // window size can temporarily disagree around Activity/inset changes.
+        if (surfaceCapabilities.currentExtent.width != UINT32_MAX &&
+            surfaceCapabilities.currentExtent.height != UINT32_MAX) {
+            width = surfaceCapabilities.currentExtent.width;
+            height = surfaceCapabilities.currentExtent.height;
+        }
+#endif
 
         // Clamp the extent to the surface capabilities' min/max bounds.
         // This is required because the window size may differ from the valid surface extent
@@ -2371,6 +2442,18 @@ namespace plume {
         }
 
         desc.textureCount = retrievedImageCount;
+#if defined(__ANDROID__)
+        switch (pickedSurfaceFormat.format) {
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            desc.format = RenderFormat::B8G8R8A8_UNORM;
+            break;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            desc.format = RenderFormat::R8G8B8A8_UNORM;
+            break;
+        default:
+            break;
+        }
+#endif
 
         std::vector<VkImage> images(desc.textureCount);
         res = vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &desc.textureCount, images.data());
@@ -2401,6 +2484,11 @@ namespace plume {
     }
 
     bool VulkanSwapChain::needsResize() const {
+#if defined(__ANDROID__)
+        if (!g_androidSurfaceReady.load(std::memory_order_acquire)) {
+            return true;
+        }
+#endif
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
         return (vk == VK_NULL_HANDLE) || (windowWidth != width) || (windowHeight != height) || (requiredPresentMode != createdPresentMode);
@@ -2443,6 +2531,11 @@ namespace plume {
     }
 
     bool VulkanSwapChain::isEmpty() const {
+#if defined(__ANDROID__)
+        if (!g_androidSurfaceReady.load(std::memory_order_acquire)) {
+            return true;
+        }
+#endif
         return (vk == VK_NULL_HANDLE) || (width == 0) || (height == 0);
     }
 
@@ -3828,6 +3921,9 @@ namespace plume {
 
         // Store properties.
         vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+        if (const auto observer = g_vulkanPhysicalDeviceObserver.load(std::memory_order_acquire)) {
+            observer(physicalDeviceProperties);
+        }
 
         // Check for supported features.
         void *featuresChain = nullptr;
@@ -4464,7 +4560,8 @@ namespace plume {
 #else
     VulkanInterface::VulkanInterface() {
 #endif
-        VkResult res = volkInitialize();
+        const auto loaderInitialize = g_vulkanLoaderInitializeCallback.load(std::memory_order_acquire);
+        VkResult res = loaderInitialize ? loaderInitialize() : volkInitialize();
         if (res != VK_SUCCESS) {
             fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
             return;
@@ -4639,3 +4736,9 @@ namespace plume {
     }
 #endif
 };
+
+#if defined(__ANDROID__)
+extern "C" void plume_set_android_surface_ready(int ready) {
+    plume::g_androidSurfaceReady.store(ready != 0, std::memory_order_release);
+}
+#endif
